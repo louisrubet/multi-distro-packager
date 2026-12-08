@@ -3,6 +3,7 @@ mdp-*/
 *.deb
 *.rpm
 *.pkg.tar.zst
+*.flatpak
 # made by tests/tests.py
 test_manifest.yaml
 __pycache__/

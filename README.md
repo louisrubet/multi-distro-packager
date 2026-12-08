@@ -8,7 +8,7 @@ This project aims to develop a tool for generating such packages for several Lin
 
 This manifest allows you to configure:
 
-- the target Linux distros and their versions, among `ubuntu`, `fedora`, `archlinux` ...
+- the target Linux distros and their versions, among `ubuntu`, `fedora`, `archlinux` ..., or a `flatpak` bundle,
 - your project sources location as a `git` repo, an `archive`, or a local directory,
 - the generation process and tools for different languages, like `cmake` and `cargo` for now, and more later,
 - the dependencies packages needed by your project,
@@ -114,6 +114,7 @@ pkg:
 | distro                  | required                    | list of couples `distro:version` to deliver for.                                                |
 |                         |                             | distros can be `ubuntu`, `fedora`, `archlinux`; `version` must match the docker repo version    |
 |                         |                             | string (`latest` for `archlinux`).                                                              |
+|                         |                             | `flatpak:<runtime>-<version>` makes a flatpak bundle, see [Flatpak](#flatpak).                  |
 | app                     | required                    |                                                                                                 |
 | app.source              | required                    | your app source description.                                                                    |
 | app.source.type         | required                    | source type among:                                                                              |
@@ -149,6 +150,8 @@ pkg:
 | pkg.priority            | optional                    | Importance like `required`, `standard`, `optional`, `extra`, etc.                               |
 | pkg.homepage            | optional                    | Homepage URL                                                                                    |
 | pkg.deps                | optional                    | Runtime dependencies, comma-separated                                                           |
+| pkg.flatpak_id          | required for `flatpak`      | Application id, e.g. `io.github.user.MyApp`                                                     |
+| pkg.flatpak_permissions | optional (`flatpak`)        | Sandbox permissions (`finish-args`), e.g. `[--share=network, --socket=wayland]`                 |
 | test.command            | optional                    | Command run after installing the package in a clean container, e.g. `myapp --version`         |
 
 **(1)** The `pkg` fields match to the following package managers:
@@ -195,10 +198,46 @@ app:
 - `ubuntu_deps` will be applied to `ubuntu_20.04`
 - `fedora_deps` will be applied to `fedora:34` and `fedora:35`
 
+## Flatpak
+
+`flatpak:<runtime>-<version>` in `distro` makes a single-file flatpak bundle, e.g.
+`myapp-1.0.0-1.x86_64.flatpak`, on a Flathub runtime:
+
+| target                     | runtime and SDK                                         |
+|----------------------------|---------------------------------------------------------|
+| `flatpak:gnome-51`         | `org.gnome.Platform` and `org.gnome.Sdk` 51             |
+| `flatpak:freedesktop-26.08`| `org.freedesktop.Platform` and `org.freedesktop.Sdk` 26.08 |
+| `flatpak:kde-6.11`         | `org.kde.Platform` and `org.kde.Sdk` 6.11               |
+
+- Only the `cargo` build type is supported: the crates are vendored, then built offline by
+  `flatpak-builder` with the `rust-stable` SDK extension. `app.build.deps` and `pkg.deps` are not
+  used: the runtime provides the libraries.
+- The binaries go to `/app/bin`, and the `app.build.files` under `/usr` to `/app`.
+- The flatpak-builder manifest written by mdpack is left near the sources, in
+  `mdp-flatpak-<runtime>-<version>-<package>/<flatpak_id>.json`.
+- `test.command` is run in the sandbox: `myapp --version` runs `flatpak run --command=myapp <flatpak_id> --version`.
+- The build and test containers are privileged, which `flatpak-builder` and `flatpak` need
+  (bubblewrap).
+- The bundle is installed with `flatpak install ./myapp-1.0.0-1.x86_64.flatpak`, its runtime
+  coming from Flathub. Publishing on Flathub is another matter: Flathub builds from a manifest
+  of its own, with the crates listed by `flatpak-cargo-generator`.
+
+Example:
+
+```yaml
+distro: [flatpak:gnome-51]
+(...)
+pkg:
+  (...)
+  flatpak_id: io.github.user.MyApp
+  flatpak_permissions: [--share=network, --socket=wayland, --socket=fallback-x11]
+```
+
 ## Caches and SELinux
 
 - The Rust toolchain, the crates and the cargo build are kept between runs in
   `~/.cache/mdpack/<image>` (`$XDG_CACHE_HOME/mdpack`), mounted as `/cache` in the containers.
+  So are the flatpak runtimes and SDKs.
 - The shared directories are mounted with `:z`, so that containers can use them on hosts where
   docker runs with SELinux (Fedora).
 

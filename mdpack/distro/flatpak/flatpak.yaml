@@ -1,0 +1,9 @@
+# default fields for flatpak, a target whose version names the runtime: flatpak:gnome-51
+pkg:
+  type: flatpak
+  arch: x86_64
+# flatpak-builder and flatpak need bubblewrap, so a privileged container; the bundle is tested
+# in a fresh container of this image
+docker:
+  privileged: true
+  test_image: fedora:latest

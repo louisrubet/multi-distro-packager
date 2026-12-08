@@ -8,6 +8,7 @@ import logging
 import yaml  # pip install pyyaml
 from cerberus import Validator  # pip cerberus pyyaml
 import argparse
+import json
 
 logging.basicConfig(stream=sys.stdout, level=logging.INFO, format='%(message)s')
 
@@ -162,7 +163,7 @@ class Manifest:
 
 
 class PkgConfBuilder:
-    def __init__(self, manifest, dest_dir):
+    def __init__(self, manifest, dest_dir, version=None):
         match (manifest.pkg.type):
             case 'deb':
                 self.to_deb(manifest, dest_dir)
@@ -170,6 +171,8 @@ class PkgConfBuilder:
                 self.to_rpm(manifest, dest_dir)
             case 'pacman':
                 self.to_pacman(manifest, dest_dir)
+            case 'flatpak':
+                self.to_flatpak(manifest, dest_dir, version)
 
     def write(self, file, text, manifest, field):
         if hasattr(manifest, field):
@@ -246,6 +249,54 @@ class PkgConfBuilder:
             conf.write('package() {\n    cp -a /app/install/. "$pkgdir"/\n}\n')
             conf.close()
 
+    # flatpak runtimes, named in the target version: flatpak:gnome-51, flatpak:freedesktop-25.08
+    FLATPAK_RUNTIMES = {'gnome': 'org.gnome', 'freedesktop': 'org.freedesktop', 'kde': 'org.kde'}
+
+    def to_flatpak(self, manifest, dest_dir, version):
+        # flatpak-builder manifest building the sources in /app/src, offline with their vendored
+        # crates; only the cargo build type for now
+        pkg, build = manifest.pkg, manifest.app.build
+        runtime, _, branch = str(version).partition('-')
+        if runtime not in self.FLATPAK_RUNTIMES or not branch:
+            raise ValueError(f'flatpak:{version} should be flatpak:<runtime>-<version>, '
+                             f'runtime among {", ".join(self.FLATPAK_RUNTIMES)}')
+        if build.type != 'cargo':
+            raise ValueError(f'build type "{build.type}" is not supported for flatpak, only cargo')
+        if not hasattr(pkg, 'flatpak_id'):
+            raise ValueError('pkg.flatpak_id is required for flatpak, ex: io.github.user.App')
+
+        bins = list(getattr(build, 'cargo_bins', None) or [pkg.package])
+        commands = ['cargo --offline build --release ' + ' '.join(getattr(build, 'cargo_options', None) or [])]
+        commands += [f'install -Dm755 target/release/{b} /app/bin/{b}' for b in bins]
+        for file in getattr(build, 'files', None) or []:
+            source, _, destination = file.partition(':')
+            # /usr in the other packages is /app in a flatpak
+            if destination.startswith('/usr/'):
+                destination = destination[len('/usr'):]
+            commands.append(f'install -Dm644 {source} /app{destination}')
+
+        prefix = self.FLATPAK_RUNTIMES[runtime]
+        flatpak = {
+            'id': pkg.flatpak_id,
+            'runtime': prefix + '.Platform',
+            'runtime-version': branch,
+            'sdk': prefix + '.Sdk',
+            'sdk-extensions': ['org.freedesktop.Sdk.Extension.rust-stable'],
+            'command': bins[0],
+            'finish-args': list(getattr(pkg, 'flatpak_permissions', None) or []),
+            'build-options': {'append-path': '/usr/lib/sdk/rust-stable/bin'},
+            'modules': [{
+                'name': pkg.package,
+                'buildsystem': 'simple',
+                'build-options': {'env': {'CARGO_HOME': f'/run/build/{pkg.package}/cargo'}},
+                'build-commands': commands,
+                'sources': [{'type': 'dir', 'path': 'src'}],
+            }],
+        }
+        # near /app/src, which its sources are relative to
+        with open(f'{dest_dir}/{pkg.flatpak_id}.json', 'w+') as conf:
+            json.dump(flatpak, conf, indent=2)
+
 
 class Packager:
 
@@ -319,6 +370,7 @@ class Packager:
         env = LocalScript(dest_dir + '/env.sh')
         env.append('#!/bin/bash\n')
         self.export_env(env, 'PKG_PACKAGE', manifest.pkg, 'package')
+        self.export_env(env, 'PKG_FLATPAK_ID', manifest.pkg, 'flatpak_id')
         self.export_env_list(env, 'APP_BUILD_CMAKE_OPTIONS', manifest.app.build, 'cmake_options')
         self.export_env_list(env, 'APP_BUILD_CARGO_OPTIONS', manifest.app.build, 'cargo_options')
         self.export_env_list(env, 'APP_BUILD_CARGO_BINS', manifest.app.build, 'cargo_bins')
@@ -331,7 +383,8 @@ class Packager:
         env.close()
 
     def make_user_deps_script(self, dest_dir, manifest, distro):
-        if hasattr(manifest.app.build, 'deps'):
+        src_path = MDPACK_DIR + '/distro/' + distro + '/install_user_deps.sh'
+        if hasattr(manifest.app.build, 'deps') and os.path.exists(src_path):
             shutil.copy(MDPACK_DIR + '/distro/' + distro + '/install_user_deps.sh',
                         dest_dir + '/install_user_deps.sh')
 
@@ -340,10 +393,10 @@ class Packager:
         if (os.path.exists(src_path)):
             shutil.copy(src_path, dest_dir + '/build.sh')
 
-    def make_pkg_script(self, dest_dir, manifest):
+    def make_pkg_script(self, dest_dir, manifest, version):
         src_path = MDPACK_DIR + '/scripts/pkg/' + manifest.pkg.type + '.sh'
         if (os.path.exists(src_path)):
-            PkgConfBuilder(manifest, dest_dir)
+            PkgConfBuilder(manifest, dest_dir, version)
             shutil.copy(src_path, dest_dir + '/pkg.sh')
 
     def make_process_script(self, dest_dir, manifest, distro):
@@ -405,7 +458,11 @@ class Packager:
         self.make_env_script(dest_dir, manifest)
         self.make_user_deps_script(dest_dir, manifest, distro)
         self.make_build_script(dest_dir, manifest)
-        self.make_pkg_script(dest_dir, manifest)
+        try:
+            self.make_pkg_script(dest_dir, manifest, version)
+        except ValueError as error:
+            logging.critical(error)
+            return False
         self.make_process_script(dest_dir, manifest, distro)
 
         if (not self.extract_source(dest_dir + '/src', manifest)):
@@ -421,7 +478,7 @@ class Packager:
         # TODO --net=host probably bad for security
         cache_dir = LocalDirectory(os.path.join(CACHE_DIR, image_tag), clear_if_exist=False).path
         if not Packager.run(
-            ['docker', 'run', *Packager.interactive(), '--net=host', '--rm', '--name',
+            ['docker', 'run', *Packager.interactive(), *Packager.privileged(manifest), '--net=host', '--rm', '--name',
              self.container_name(image_tag, manifest), '-v', dest_dir + ':/app:z', '-v', cache_dir + ':/cache:z',
              image_tag, '/bin/bash', '-x', '/app/whole_process.sh']):
             return False
@@ -441,9 +498,16 @@ class Packager:
         self.make_test_script(dest_dir, manifest, distro)
 
         # TODO --net=host probably bad for security
+        # a target without a docker image of its own (flatpak) is tested in its docker.test_image
+        image = str(getattr(getattr(manifest, 'docker', None), 'test_image', None) or distro + ':' + version)
         return Packager.run(
-            ['docker', 'run', *Packager.interactive(), '--net=host', '--rm', '-v', dest_dir + ':/app:z',
-             distro + ':' + version, '/bin/bash', '-x', '/app/test.sh'])
+            ['docker', 'run', *Packager.interactive(), *Packager.privileged(manifest), '--net=host', '--rm',
+             '-v', dest_dir + ':/app:z', image, '/bin/bash', '-x', '/app/test.sh'])
+
+    @ staticmethod
+    def privileged(manifest):
+        "docker run options: privileged when the target needs it (flatpak, for bubblewrap)"
+        return ['--privileged'] if getattr(getattr(manifest, 'docker', None), 'privileged', False) else []
 
     @ staticmethod
     def interactive():
